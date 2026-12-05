@@ -35,6 +35,9 @@ const sdkBoundaryFiles = [
   'src/auth/**',
   'src/internal/auth/**',
   'src/helpers/**',
+  // Durable batch ledger: parses untrusted manifest/result JSON at its I/O
+  // boundary, normalizes arbitrary payloads and owns file/lock persistence.
+  'src/batch-ledger/**',
   'src/realtime/**',
   'src/beta/realtime/**',
   'src/lib/*Stream.ts',
@@ -110,6 +113,7 @@ module.exports = defineConfig({
       files: [
         ...fixtureAndVendorFiles,
         'src/helpers/**',
+        'src/batch-ledger/**',
         'src/lib/transform.ts',
         'src/internal/assistant-stream-delta.ts',
         'src/internal/uploads.ts',
@@ -1361,6 +1365,10 @@ module.exports = defineConfig({
         'tests/oxlint-config.test.ts',
         'tests/resource-exports.test.ts',
         'tests/uploads.test.ts',
+        // The process-boundary regression resolves the installed ts-node bin via
+        // __dirname to spawn real child processes; the CLI guards its CJS entry.
+        'tests/batch-ledger/concurrency.test.ts',
+        'src/batch-ledger/cli.ts',
         'vitest.config.mts',
       ],
       rules: {

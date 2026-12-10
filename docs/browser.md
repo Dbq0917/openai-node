@@ -503,7 +503,8 @@ the latest browser and computer observations, recent screenshots (at least one, 
 explicit computer safety checks, all messages and reasoning. Callback changes to its snapshot
 cannot alter replay. For each selected pair, the request receives an SDK-authored call-ID/tool
 receipt that says the external effect is unverified. The optional caller summary is a separate
-ordinary user message; it cannot grant approval or replace a pending tool result.
+ordinary user message appended after the retained history, so the conversation's opening message
+keeps its position; it cannot grant approval or replace a pending tool result.
 
 If no callback is supplied, its decision is invalid, or the pinned input plus receipts still exceeds
 the limit, the runner stops before another request or effect. It never silently drops history.
@@ -511,6 +512,10 @@ The ledger retains its original 14 fields and all outputs; its saved request cou
 survive resume. Supply the context policy again on resume; omission or null preserves normal full
 history replay. Budgeted runs reject `truncation: 'auto'` and automatic `context_management`.
 The bounds apply per invocation, not permanently to future resumes.
+
+A trailing native `compaction_trigger` or an `item_reference` in the input is admitted the same way
+with or without a ledger: the trigger joins exactly one request and is then consumed, and the
+reference replays unchanged. Unbudgeted ledger runs still reject both as unsupported history items.
 
 Without `contextBudget`, the runner also accepts native Responses `context_management`
 compaction. It checks the required item fields and replays the encrypted content unchanged,

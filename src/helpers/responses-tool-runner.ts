@@ -252,7 +252,10 @@ export interface ResponsesContextBudget {
   maxInputImages: number;
   /** Minimum newest screenshot pairs retained (default 1). */
   keepRecentScreenshots?: number;
-  /** Called only when the validated next input exceeds a bound, before request admission. */
+  /**
+   * Called only when the validated next input exceeds a bound, before request admission.
+   * The optional summary is appended after the retained history; the opening message keeps its position.
+   */
   compact?: (snapshot: {
     history: ResponseInputItem[];
     eligibleCallIds: string[];
@@ -1879,7 +1882,7 @@ export class ResponsesToolRunner {
     }
   }
 
-  private validateBoundary(value: ResponsesRunnerCheckpoint, tools: Tool[]): void {
+  private validateBoundary(value: ResponsesRunnerCheckpoint, tools: Tool[], budgetOnly = false): void {
     if (
       Object.keys(value).length !== 14 ||
       value.version !== 1 ||
@@ -1898,7 +1901,7 @@ export class ResponsesToolRunner {
       throw new TypeError('Invalid or unresolved ledger boundary.');
     }
     this.validateLedgerArrays(value);
-    const returned = this.validateHistory(value.history, tools);
+    const returned = this.validateHistory(value.history, tools, budgetOnly);
     if (
       new Set(value.attempted_call_ids).size !== value.attempted_call_ids.length ||
       value.attempted_call_ids.some((id) => typeof id !== 'string' || !returned.has(id))
@@ -2252,7 +2255,7 @@ export class ResponsesToolRunner {
       if (Object.keys(resume).length !== keys.length || keys.some((key) => !hasOwn(resume, key))) {
         throw new TypeError('Resume requires the exact current checkpoint fields.');
       }
-      this.validateBoundary(resume, declarations);
+      this.validateBoundary(resume, declarations, Boolean(options.contextBudget));
       if (
         ledgerJSON(resume.tools) !== ledgerJSON(savedTools) ||
         resume.run_id !== ledger.run_id ||
@@ -2264,7 +2267,7 @@ export class ResponsesToolRunner {
       }
     }
     ledger.history = resume ? [...resume.history, ...freshInput] : freshInput;
-    this.validateBoundary(ledger, declarations);
+    this.validateBoundary(ledger, declarations, Boolean(options.contextBudget));
     return { ledger, record, parameters, declarations, attempted, completed };
   }
 
@@ -2314,15 +2317,15 @@ export class ResponsesToolRunner {
         return input;
       }
       this.validateHistory(input, tools, true);
-      return this.budgetedInput(input, tools, contextBudget, parameters, true, signal);
+      return this.budgetedInput(input, tools, contextBudget, parameters, signal);
     }
     if (step >= maxSteps) {
       throw new RunnerValidationError('ResponsesToolRunner reached maxSteps.');
     }
     ledger.phase = 'boundary';
-    this.validateBoundary(ledger, tools);
+    this.validateBoundary(ledger, tools, Boolean(contextBudget));
     const history = contextBudget
-      ? await this.budgetedInput(ledger.history, tools, contextBudget, parameters, false, signal)
+      ? await this.budgetedInput(ledger.history, tools, contextBudget, parameters, signal)
       : ledger.history;
     ledger.consumed_requests = step + 1;
     if (tools.some((tool) => allowedServerTypes.has(tool.type))) {
@@ -2381,7 +2384,6 @@ export class ResponsesToolRunner {
     tools: Tool[],
     budget: ResponsesContextBudget,
     parameters: ResponseCreateParamsNonStreaming,
-    budgetOnly: boolean,
     signal?: AbortSignal,
   ): Promise<ResponseInputItem[]> {
     parameters.truncation = 'disabled';
@@ -2401,7 +2403,8 @@ export class ResponsesToolRunner {
     });
     signal?.throwIfAborted();
     const projected = ResponsesToolRunner.compactHistory(history, eligibleCallIds, supplied);
-    this.validateHistory(projected, tools, budgetOnly);
+    // Budgeted requests are ephemeral projections in both ledger and ordinary modes.
+    this.validateHistory(projected, tools, true);
     const measured = ResponsesToolRunner.measureInput(projected);
     if (measured.inputBytes > budget.maxInputBytes || measured.inputImages > budget.maxInputImages) {
       throw new RunnerValidationError('Responses input still exceeds the context budget.');
@@ -2502,12 +2505,6 @@ export class ResponsesToolRunner {
       throw new TypeError('Only eligible complete calls can be omitted.');
     }
     const projected: ResponseInputItem[] = [];
-    if (typeof decision['summary'] === 'string') {
-      projected.push({
-        role: 'user',
-        content: `Caller summary of omitted completed tool results: ${decision['summary']}`,
-      });
-    }
     for (const item of history) {
       const callId = ResponsesToolRunner.compactableCallId(item);
       if (callId !== undefined && dropped.has(callId)) {
@@ -2525,6 +2522,13 @@ export class ResponsesToolRunner {
       } else {
         projected.push(item);
       }
+    }
+    // The summary trails the retained history so the caller's opening message keeps its position.
+    if (typeof decision['summary'] === 'string') {
+      projected.push({
+        role: 'user',
+        content: `Caller summary of omitted completed tool results: ${decision['summary']}`,
+      });
     }
     return projected;
   }
@@ -3219,6 +3223,12 @@ export class ResponsesToolRunner {
             await dispatch(item);
           }
           if (ledger) {
+            // A budgeted trigger is consumed by the request just admitted, as in ordinary runs.
+            // The supported ES2020 library does not provide Array.prototype.at.
+            // oxlint-disable-next-line unicorn/prefer-at
+            if (contextBudget && ledger.history[ledger.history.length - 1]?.type === 'compaction_trigger') {
+              ledger.history = ledger.history.slice(0, -1);
+            }
             ledger.history = ledgerCopy([
               ...ledger.history,
               ...toResponseInputItems(pending),
@@ -3228,7 +3238,7 @@ export class ResponsesToolRunner {
             ledger.phase = 'boundary';
             ledger.pending_items = [];
             ledger.returned_outputs = [];
-            this.validateBoundary(ledger, declarations);
+            this.validateBoundary(ledger, declarations, Boolean(contextBudget));
             // oxlint-disable-next-line no-await-in-loop
             await record?.();
           } else {

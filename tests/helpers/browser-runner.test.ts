@@ -6947,6 +6947,123 @@ describe('ResponsesToolRunner request context budget', () => {
     expect(second.bodies).toHaveLength(1);
     expect(execute).toHaveBeenCalledTimes(1);
   });
+
+  test.each([false, true])(
+    'keeps the opening message first and appends the caller summary last (ledger=%s)',
+    async (withLedger) => {
+      const identity = { role: 'user' as const, content: '我是 VIP，走加急渠道。' };
+      const execute = vi.fn(() => 'x'.repeat(600));
+      const runner = new ResponsesToolRunner({
+        functions: [{ tool: { type: 'function', name: 'record', parameters: {}, strict: false }, execute }],
+      });
+      const h = harness([
+        { output: [wireCall('record', {}, 'one')] },
+        { output: [wireCall('record', {}, 'two')] },
+        { output: [message] },
+      ]);
+      const saved = recording();
+      const compact = vi.fn(({ eligibleCallIds }: { eligibleCallIds: string[] }) => ({
+        dropCallIds: eligibleCallIds,
+        summary: '早期结果已省略。',
+      }));
+      await expect(
+        runner.run(
+          h.client,
+          { ...input, input: [identity] },
+          {
+            ...(withLedger ? { ledger: saved.ledger } : {}),
+            contextBudget: { maxInputBytes: 1200, maxInputImages: 0, compact },
+          },
+        ),
+      ).resolves.toHaveProperty('output_text', 'done');
+      expect(compact).toHaveBeenCalled();
+      expect(h.bodies.length).toBeGreaterThan(2);
+      for (const body of h.bodies) {
+        // SAFETY: This is outgoing JSON input captured after native history validation.
+        const history = body['input'] as ResponseInputItem[];
+        expect(history[0]).toEqual(identity);
+        for (const [index, item] of history.entries()) {
+          if (
+            'content' in item &&
+            typeof item.content === 'string' &&
+            item.content.startsWith('Caller summary of omitted completed tool results:')
+          ) {
+            expect(item.content).toContain('早期结果已省略。');
+            expect(index).toBe(history.length - 1);
+          }
+        }
+      }
+      // SAFETY: The fixture captures the third validated input as native JSON items.
+      const projected = h.bodies[2]?.['input'] as ResponseInputItem[];
+      expect(JSON.stringify(projected)).toContain('Runner receipt:');
+      // The supported ES2020 library does not provide Array.prototype.at.
+      // oxlint-disable-next-line unicorn/prefer-at
+      expect(projected[projected.length - 1]).toMatchObject({ role: 'user' });
+    },
+  );
+
+  test('budgeted ledger runs consume a trailing compaction trigger once', async () => {
+    const execute = vi.fn(() => 'ok');
+    const runner = new ResponsesToolRunner({
+      functions: [{ tool: { type: 'function', name: 'record', parameters: {}, strict: false }, execute }],
+    });
+    const original: ResponseInputItem[] = [
+      { role: 'user', content: 'fixture task' },
+      { type: 'compaction_trigger' },
+    ];
+    const h = harness([{ output: [wireCall('record', {}, 'new')] }, { output: [message] }]);
+    const saved = recording();
+    await expect(
+      runner.run(
+        h.client,
+        { ...input, input: original },
+        { ledger: saved.ledger, contextBudget: { maxInputBytes: 10_000, maxInputImages: 0 } },
+      ),
+    ).resolves.toHaveProperty('output_text', 'done');
+    expect(execute).toHaveBeenCalledOnce();
+    // SAFETY: This is outgoing JSON input captured after native history validation.
+    const sent = h.bodies.map((body) => body['input'] as ResponseInputItem[]);
+    const [first] = sent;
+    if (!Array.isArray(first)) {
+      throw new TypeError('Expected native request input');
+    }
+    // The supported ES2020 library does not provide Array.prototype.at.
+    // oxlint-disable-next-line unicorn/prefer-at
+    expect(first[first.length - 1]).toEqual({ type: 'compaction_trigger' });
+    expect(sent[1]).not.toContainEqual({ type: 'compaction_trigger' });
+    const [final] = saved.writes.slice(-1);
+    expect(final?.history).not.toContainEqual({ type: 'compaction_trigger' });
+  });
+
+  test.each([false, true])('budgeted runs replay a native item reference (ledger=%s)', async (withLedger) => {
+    const reference = { id: 'ref_fixture', type: 'item_reference' as const };
+    const h = harness([{ output: [message] }]);
+    const saved = recording();
+    await expect(
+      new ResponsesToolRunner({}).run(
+        h.client,
+        { ...input, input: [{ role: 'user', content: 'fixture task' }, reference] },
+        {
+          ...(withLedger ? { ledger: saved.ledger } : {}),
+          contextBudget: { maxInputBytes: 10_000, maxInputImages: 0 },
+        },
+      ),
+    ).resolves.toHaveProperty('output_text', 'done');
+    expect(h.bodies[0]?.['input']).toContainEqual(reference);
+  });
+
+  test('unbudgeted ledger runs still reject ephemeral trigger and reference items', async () => {
+    const items: ResponseInputItem[] = [
+      { role: 'user', content: 'fixture task' },
+      { id: 'ref_fixture', type: 'item_reference' },
+      { type: 'compaction_trigger' },
+    ];
+    const h = harness([{ output: [message] }]);
+    await expect(
+      new ResponsesToolRunner({}).run(h.client, { ...input, input: items }, { ledger: recording().ledger }),
+    ).rejects.toThrow('Ledger history contains unsupported items');
+    expect(h.bodies).toHaveLength(0);
+  });
 });
 
 describe('ResponsesToolRunner selective early execution', () => {

@@ -1,4 +1,4 @@
-import { OpenAIError, APIError } from './error';
+import { OpenAIError, APIError, StreamIncompleteError } from './error';
 import type { ReadableStream } from '../internal/shim-types';
 import { makeReadableStream, ReadableStreamToAsyncIterable } from '../internal/shims';
 import { findDoubleNewlineIndex, LineDecoder } from '../internal/decoders/line';
@@ -11,6 +11,13 @@ type Bytes = string | ArrayBuffer | Uint8Array | null | undefined;
 
 function isTransportAbortError(error: unknown): boolean {
   return !(error instanceof APIError) && isAbortError(error);
+}
+
+type SSEEventData = { type?: unknown };
+
+// oxlint-disable-next-line anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters -- Parsed SSE data is untrusted and must be checked before reading its discriminator.
+function isSSEEventData(value: unknown): value is SSEEventData {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 type StreamTeeQueue<Item> = {
@@ -116,6 +123,7 @@ export class Stream<Item> implements AsyncIterable<Item> {
     let consumed = false;
     const logger = client ? loggerFor(client) : console;
 
+    // oxlint-disable-next-line eslint/complexity -- One SSE decoder owns framing, sentinel, terminal, error, and cleanup behavior.
     async function* iterator(): AsyncIterator<Item, any, undefined> {
       if (consumed) {
         throw new OpenAIError('Cannot iterate over a consumed stream, use `.tee()` to split the stream.');
@@ -123,6 +131,8 @@ export class Stream<Item> implements AsyncIterable<Item> {
       consumed = true;
       let done = false;
       let receivedCompletionSentinel = false;
+      let sawResponseLifecycle = false;
+      let sawResponseTerminal = false;
       const messages = _iterSSEMessages(response, controller);
       const closeMessages = messages.return.bind(messages);
       messages.return = (value) => {
@@ -148,6 +158,27 @@ export class Stream<Item> implements AsyncIterable<Item> {
             throw new SyntaxError('Error reading response: malformed server-sent event JSON.');
           }
 
+          if (isSSEEventData(data)) {
+            switch (data.type) {
+              case 'response.created':
+              case 'response.queued':
+              case 'response.in_progress': {
+                sawResponseLifecycle = true;
+                break;
+              }
+              case 'response.completed':
+              case 'response.failed':
+              case 'response.incomplete': {
+                sawResponseLifecycle = true;
+                sawResponseTerminal = true;
+                break;
+              }
+              default: {
+                break;
+              }
+            }
+          }
+
           if (streamMode === 'legacy') {
             if (sse.event?.startsWith('thread.')) {
               // SAFETY: Named SSE events use the public stream's event/data envelope; Item is the caller-selected API event contract.
@@ -170,6 +201,7 @@ export class Stream<Item> implements AsyncIterable<Item> {
         // Abort errors and cleanup failures after the completion sentinel are non-fatal.
         if (
           receivedCompletionSentinel ||
+          sawResponseTerminal ||
           isTransportAbortError(e) ||
           (controller.signal.aborted && e === controller.signal.reason)
         ) {
@@ -181,6 +213,10 @@ export class Stream<Item> implements AsyncIterable<Item> {
         if (!done) {
           controller.abort();
         }
+      }
+      if (sawResponseLifecycle && !sawResponseTerminal && !controller.signal.aborted) {
+        controller.abort();
+        throw new StreamIncompleteError();
       }
     }
 

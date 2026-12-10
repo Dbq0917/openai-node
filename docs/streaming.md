@@ -70,8 +70,11 @@ stream.on('response.function_call_arguments.delta', (event) => {
 
 Use `.on('event', listener)` to observe every server event, or `for await (const event of stream)` to process events
 sequentially. `finalResponse()` waits for stream consumption to finish and returns the latest accumulated response
-snapshot. Check the returned response's `status` before treating it as complete: network, request, and abort errors
-reject, but a clean EOF can resolve with a partial response whose status is not `completed`.
+snapshot. A Responses stream resolves only after a terminal lifecycle event. A clean EOF without `response.completed`,
+`response.failed`, or `response.incomplete` is treated as a truncated stream and rejects with the exported
+`StreamIncompleteError`; network, request, and abort errors also reject. If the terminal event is
+`response.failed` or `response.incomplete`, the returned snapshot carries that status so callers do not mistake it for a
+successful completion.
 
 See the [Responses streaming example](../examples/responses/stream.ts) and the
 [streamed tools example](../examples/responses/streaming-tools.ts).
@@ -180,10 +183,13 @@ if (response.status !== 'completed') {
 console.log(response.output_text);
 ```
 
-Reuse the initial response only after receiving `response.completed`. Failed or incomplete terminal events are errors,
-not interruptions to resume. A clean end without a terminal event can still leave a background response queued or in
-progress, in which case retrieve it to continue streaming. Check the final snapshot's status before treating its output
-as complete.
+Reuse the initial response only after receiving `response.completed`. Failed or incomplete terminal events are final
+outcomes, not interruptions to resume. The streaming helper automatically resumes a truncated Responses stream by
+replaying the stored response, reusing the caller's idempotency key, and treating a clean end without a terminal event
+as retryable within the configured retry budget. If that budget is exhausted, `finalResponse()` rejects instead of
+returning a partial response as complete. A background response that outlives the stream can still be retrieved
+manually with the pattern above to continue streaming. Check the final snapshot's status before treating its output as
+complete.
 
 `starting_after` suppresses events that the application has already handled. The helper still replays earlier events
 internally so snapshots and `finalResponse()` include the entire response. When resuming a response that used parsed

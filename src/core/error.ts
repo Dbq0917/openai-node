@@ -3,6 +3,20 @@ import type { OAuthErrorCode } from '../resources/shared';
 
 export class OpenAIError extends Error {}
 
+/**
+ * Raised when a streaming response ends without its protocol-level terminal
+ * event. A clean transport EOF is not enough to treat a Responses stream as
+ * complete.
+ */
+export class StreamIncompleteError extends OpenAIError {
+  constructor(
+    message = 'Stream ended before a terminal lifecycle event (response.completed, response.failed, or response.incomplete).',
+  ) {
+    super(message);
+    this.name = 'StreamIncompleteError';
+  }
+}
+
 export class APIError<
   TStatus extends number | undefined = number | undefined,
   THeaders extends Headers | undefined = Headers | undefined,

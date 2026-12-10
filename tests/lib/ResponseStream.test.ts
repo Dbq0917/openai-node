@@ -1,5 +1,5 @@
 import { expectTypeOf, vi } from 'vitest';
-import OpenAI, { APIError, APIUserAbortError, OpenAIError } from 'openai';
+import OpenAI, { APIError, APIUserAbortError, OpenAIError, StreamIncompleteError } from 'openai';
 import { ReadableStreamFrom } from 'openai/internal/shims';
 import { ResponseStream } from 'openai/lib/responses/ResponseStream';
 import * as responseAccumulator from 'openai/internal/responses/response-accumulator';
@@ -134,12 +134,13 @@ describe('.stream()', () => {
         entrypoint === 'client'
           ? client.responses.stream({ model: '', input: 'read' })
           : ResponseStream.fromReadableStream(readableStreamFromEvents(events));
+      if (terminal === null) {
+        await expect(stream.finalResponse()).rejects.toBeInstanceOf(StreamIncompleteError);
+        return;
+      }
       const final = await stream.finalResponse();
-      expect(final.output.map((item) => item.id)).toEqual(
-        terminal ? ['msg_second', 'msg_first'] : ['msg_first', 'msg_second'],
-      );
-      const derivedText = terminal ? 'BetaAlpha' : 'AlphaBeta';
-      expect(final.output_text).toBe(explicitText ? 'supplied terminal text' : derivedText);
+      expect(final.output.map((item) => item.id)).toEqual(['msg_second', 'msg_first']);
+      expect(final.output_text).toBe(explicitText ? 'supplied terminal text' : 'BetaAlpha');
     },
   );
 
@@ -501,6 +502,15 @@ describe('.stream()', () => {
         { type: 'response.output_item.added', sequence_number: 2, output_index: 7, item: second },
         { type: 'response.in_progress', sequence_number: 3, response: progress },
       ];
+      const finish = makeResponse({ status: 'incomplete' });
+      if (text === 'provided') {
+        finish.output = [first, second];
+        finish.output_text = 'server text';
+      } else {
+        Reflect.deleteProperty(finish, 'output');
+        Reflect.deleteProperty(finish, 'output_text');
+      }
+      events.push({ type: 'response.incomplete', sequence_number: 4, response: finish });
       const client = new OpenAI({
         apiKey: 'local-test',
         fetch: async () =>
@@ -564,6 +574,10 @@ describe('.stream()', () => {
           logprobs: [],
         },
       ];
+      const finish = makeResponse({ status: 'incomplete' });
+      Reflect.deleteProperty(finish, 'output');
+      Reflect.deleteProperty(finish, 'output_text');
+      events.push({ type: 'response.incomplete', sequence_number: 7, response: finish });
       const client = new OpenAI({
         apiKey: 'synthetic',
         fetch: async () =>
@@ -1203,6 +1217,10 @@ describe('.stream()', () => {
           logprobs: [],
         },
       ];
+      const finish = makeResponse({ status: 'incomplete' });
+      Reflect.deleteProperty(finish, 'output');
+      Reflect.deleteProperty(finish, 'output_text');
+      events.push({ type: 'response.incomplete', sequence_number: 2, response: finish });
       const emitted = vi.fn();
       const raw: ResponseStreamEvent[] = [];
       const stream = ResponseStream.fromReadableStream(readableStreamFromEvents(events));
@@ -1263,6 +1281,10 @@ describe('.stream()', () => {
         delta: 'true}',
       },
     ];
+    const finish = makeResponse({ status: 'incomplete' });
+    Reflect.deleteProperty(finish, 'output');
+    Reflect.deleteProperty(finish, 'output_text');
+    events.push({ type: 'response.incomplete', sequence_number: 2, response: finish });
     const emitted = vi.fn();
     const stream = ResponseStream.fromReadableStream(readableStreamFromEvents(events));
     stream.on('event', (event) => {
@@ -1326,6 +1348,16 @@ describe('.stream()', () => {
           response: makeResponse({ output, output_text: 'firstforeign' }),
         },
         delta,
+        {
+          type: 'response.incomplete',
+          sequence_number: 2,
+          response: (() => {
+            const response = makeResponse({ status: 'incomplete' });
+            Reflect.deleteProperty(response, 'output');
+            Reflect.deleteProperty(response, 'output_text');
+            return response;
+          })(),
+        },
       ];
       const transport = {
         controller: new AbortController(),
@@ -1360,7 +1392,7 @@ describe('.stream()', () => {
 
   describe.each(['SSE', 'serialized stream'])('%s shell output collections', (transport) => {
     function shellStream(commands: unknown, commandIndex: number, eventType: 'delta' | 'done') {
-      const events = [
+      const events: (ResponseStreamEvent | Record<string, unknown>)[] = [
         {
           type: 'response.created',
           sequence_number: 0,
@@ -1395,6 +1427,10 @@ describe('.stream()', () => {
             : { output: [{ stdout: 'result', stderr: '', outcome: { type: 'exit', exit_code: 0 } }] }),
         },
       ];
+      const finish = makeResponse({ status: 'incomplete' });
+      Reflect.deleteProperty(finish, 'output');
+      Reflect.deleteProperty(finish, 'output_text');
+      events.push({ type: 'response.incomplete', sequence_number: 2, response: finish });
       if (transport === 'serialized stream') {
         const encoder = new TextEncoder();
         return ResponseStream.fromReadableStream(
@@ -1549,6 +1585,10 @@ describe('.stream()', () => {
         output: [{ stdout: 'first final', stderr: 'final warning', outcome: { type: 'exit', exit_code: 7 } }],
       },
     ];
+    const finish = makeResponse({ status: 'incomplete' });
+    Reflect.deleteProperty(finish, 'output');
+    Reflect.deleteProperty(finish, 'output_text');
+    events.push({ type: 'response.incomplete', sequence_number: 13, response: finish });
     const emittedTypes: ResponseStreamEvent['type'][] = [];
     const obfuscation: (string | undefined)[] = [];
     const stream = ResponseStream.fromReadableStream(readableStreamFromEvents(events))
@@ -1565,7 +1605,12 @@ describe('.stream()', () => {
 
     expect(emittedTypes).toEqual(
       events
-        .filter((event) => event.type !== 'response.created' && event.type !== 'response.output_item.added')
+        .filter(
+          (event) =>
+            event.type !== 'response.created' &&
+            event.type !== 'response.output_item.added' &&
+            event.type !== 'response.incomplete',
+        )
         .map((event) => event.type),
     );
     expect(obfuscation).toEqual(['padding', undefined]);
@@ -1942,7 +1987,12 @@ describe('.stream()', () => {
       sequence_number: 0,
       response: makeResponse(),
     } satisfies ResponseStreamEvent;
-    const stream = ResponseStream.fromReadableStream(readableStreamFromEvents([created]));
+    const completed = {
+      type: 'response.completed',
+      sequence_number: 1,
+      response: makeResponse({ status: 'completed' }),
+    } satisfies ResponseStreamEvent;
+    const stream = ResponseStream.fromReadableStream(readableStreamFromEvents([created, completed]));
 
     await stream.finalResponse();
 

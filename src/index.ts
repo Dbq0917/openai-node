@@ -22,6 +22,7 @@ export {
   InvalidWebhookSignatureError,
   OAuthError,
   SubjectTokenProviderError,
+  StreamIncompleteError,
 } from './core/error';
 
 export { AzureOpenAI, type AzureClientOptions } from './azure';

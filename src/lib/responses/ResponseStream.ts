@@ -8,9 +8,11 @@ import type {
 import type { RequestOptions } from '../../internal/request-options';
 import type { ReadableStream } from '../../internal/shim-types';
 import { CancelReadableStream } from '../../internal/shims';
+import { buildHeaders } from '../../internal/headers';
 import { APIPromise } from '../../core/api-promise';
-import { APIError, OpenAIError } from '../../error';
+import { APIError, OpenAIError, StreamIncompleteError } from '../../error';
 import type OpenAI from '../../index';
+import { uuid4 } from '../../internal/utils/uuid';
 import { EventStream } from '../EventStream';
 import type { BaseEvents } from '../EventStream';
 import type { ResponseFunctionCallArgumentsDeltaEvent, ResponseTextDeltaEvent } from './EventTypes';
@@ -207,6 +209,7 @@ export class ResponseStream<ParsedT = null>
     this.#unfinishedOutput.clear();
   }
 
+  // oxlint-disable-next-line eslint/complexity -- Lifecycle normalization owns terminal reconstruction and validation in one place.
   #prepareEvent(event: ResponseStreamEvent): ResponseStreamEvent | null {
     if (
       event.type === 'response.created' ||
@@ -605,6 +608,7 @@ export class ResponseStream<ParsedT = null>
     return parsedResponse;
   }
 
+  /* oxlint-disable eslint/complexity, eslint/no-await-in-loop -- The stream retry loop must consume attempts sequentially and own resume/backoff state. */
   protected async _createOrRetrieveResponse(
     client: OpenAI,
     params: ResponseStreamParams,
@@ -612,55 +616,157 @@ export class ResponseStream<ParsedT = null>
     getTextFormat = resolveResponseParseOptions(params).getTextFormat,
   ): Promise<ParsedResponse<ParsedT>> {
     this._listenForAbort(options?.signal);
-    this.#beginRequest();
+    const requestOptions = withStreamIdempotencyKey(client, options);
+    const maxRetries = normalizeStreamRetryCount(options?.maxRetries ?? client.maxRetries);
+    const startingAfter = 'response_id' in params ? (params.starting_after ?? null) : null;
+    const originalResponseId = 'response_id' in params ? params.response_id : undefined;
+    const createBody = 'response_id' in params ? undefined : { ...params, stream: true as const };
+    let retriesRemaining = maxRetries;
+    let resumeId: string | undefined = 'response_id' in params ? params.response_id : undefined;
+    let nextStartingAfter = startingAfter;
+    let lastEmittedSequence = startingAfter;
+    let format: ResponseParserTextFormat | undefined;
+    let connected = false;
 
-    let stream: Stream<ResponseStreamEvent> | undefined;
-    let format: ResponseParserTextFormat;
-    let starting_after: number | null = null;
-    if ('response_id' in params) {
-      format = getTextFormat({ body: params });
-      // Keep the full replay so that `accumulateResponse()` sees `response.created` and can build
-      // complete snapshots before locally filtering events at `starting_after`.
-      stream = await client.responses.retrieve(
-        params.response_id,
-        { stream: true },
-        { ...options, signal: this.controller.signal, stream: true },
-      );
-      starting_after = params.starting_after ?? null;
-    } else {
-      const body = { ...params, stream: true as const };
-      let prepared: RequestOptions = { body };
-      let responseBody: ReadableStream<Uint8Array> | null = null;
-      let request = client.responses.create(body, { ...options, signal: this.controller.signal });
-      // Custom transports can return a plain promise without the prepared request metadata.
-      if (request instanceof APIPromise) {
-        request = request._thenUnwrap((events, props) => {
-          prepared = props.options;
-          responseBody = props.response.body;
-          return events;
+    for (;;) {
+      this.#beginRequest();
+      const attemptStartingAfter = nextStartingAfter;
+      let stream: Stream<ResponseStreamEvent>;
+
+      if (resumeId) {
+        if (!('retrieve' in client.responses)) {
+          resumeId = undefined;
+          nextStartingAfter = null;
+          continue;
+        }
+        if (originalResponseId) {
+          format ??= getTextFormat({ body: params });
+        }
+        try {
+          // Replaying the stored response rebuilds the same snapshot and lets us
+          // suppress events that were already delivered before the interruption.
+          stream = await client.responses.retrieve(
+            resumeId,
+            { stream: true },
+            { ...requestOptions, signal: this.controller.signal, stream: true },
+          );
+        } catch (error) {
+          if (this.controller.signal.aborted) {
+            throw this._userAbortError();
+          }
+          const canFallbackToCreate =
+            !(error instanceof APIError) || error.status === 404 || error.status === 405;
+          if (retriesRemaining <= 0 || originalResponseId || !canFallbackToCreate) {
+            throw error;
+          }
+          retriesRemaining -= 1;
+          resumeId = undefined;
+          nextStartingAfter = null;
+          continue;
+        }
+      } else {
+        if (!createBody) {
+          throw new OpenAIError('Cannot create a response stream from replay parameters.');
+        }
+        const body = createBody;
+        let prepared: RequestOptions = { body };
+        let responseBody: ReadableStream<Uint8Array> | null = null;
+        let request = client.responses.create(body, {
+          ...requestOptions,
+          signal: this.controller.signal,
         });
+        // Custom transports can return a plain promise without the prepared request metadata.
+        if (request instanceof APIPromise) {
+          request = request._thenUnwrap((events, props) => {
+            prepared = props.options;
+            responseBody = props.response.body;
+            return events;
+          });
+        }
+        stream = await request;
+        try {
+          format ??= getTextFormat(prepared);
+        } catch (error) {
+          // Validation precedes iteration, so close the open response here.
+          this.abort();
+          stream.controller.abort();
+          void cancelUnconsumedBody(responseBody);
+          throw error;
+        }
       }
-      stream = await request;
-      try {
-        format = getTextFormat(prepared);
-      } catch (error) {
-        // Validation precedes iteration, so close the open response here.
-        this.abort();
-        stream.controller.abort();
-        void cancelUnconsumedBody(responseBody);
-        throw error;
-      }
-    }
 
-    this._connected();
-    for await (const event of stream) {
-      this.#addEvent(event, starting_after);
+      if (!connected) {
+        this._connected();
+        connected = true;
+      }
+
+      let terminal = false;
+      let handlingEvent = false;
+      let responseId = resumeId;
+      let emittedThrough = lastEmittedSequence;
+      try {
+        for await (const event of stream) {
+          const type = eventType(event);
+          if (isTerminalResponseEventType(type)) {
+            terminal = true;
+          }
+
+          handlingEvent = true;
+          this.#addEvent(event, attemptStartingAfter);
+          handlingEvent = false;
+
+          if (this.#currentResponseSnapshot?.id) {
+            responseId ??= this.#currentResponseSnapshot.id;
+          }
+          const sequenceNumber = eventSequenceNumber(event);
+          if (
+            sequenceNumber !== undefined &&
+            (attemptStartingAfter == null || sequenceNumber > attemptStartingAfter)
+          ) {
+            emittedThrough =
+              emittedThrough == null ? sequenceNumber : Math.max(emittedThrough, sequenceNumber);
+          }
+        }
+      } catch (error) {
+        if (this.controller.signal.aborted) {
+          throw this._userAbortError();
+        }
+        // User listeners and protocol validation errors are not transport failures.
+        if (handlingEvent) {
+          throw error;
+        }
+        // A terminal event already completed this response. A subsequent socket
+        // failure must not start another billable generation.
+        if (terminal) {
+          return this.#endRequest(format);
+        }
+        if (retriesRemaining <= 0 || !isRetryableResponseStreamError(error)) {
+          throw error;
+        }
+        retriesRemaining -= 1;
+        lastEmittedSequence = emittedThrough;
+        resumeId = responseId;
+        nextStartingAfter = resumeId ? lastEmittedSequence : null;
+        continue;
+      }
+
+      if (this.controller.signal.aborted) {
+        throw this._userAbortError();
+      }
+      if (!terminal) {
+        if (retriesRemaining <= 0) {
+          throw new StreamIncompleteError();
+        }
+        retriesRemaining -= 1;
+        lastEmittedSequence = emittedThrough;
+        resumeId = responseId;
+        nextStartingAfter = resumeId ? lastEmittedSequence : null;
+        continue;
+      }
+      return this.#endRequest(format);
     }
-    if (stream.controller.signal?.aborted) {
-      throw this._userAbortError();
-    }
-    return this.#endRequest(format);
   }
+  /* oxlint-enable eslint/complexity, eslint/no-await-in-loop */
 
   protected async _fromReadableStream(
     readableStream: ReadableStream,
@@ -670,11 +776,16 @@ export class ResponseStream<ParsedT = null>
     this.#beginRequest();
     this._connected();
     const stream = Stream.fromReadableStream<ResponseStreamEvent>(readableStream, this.controller);
+    let terminal = false;
     for await (const event of stream) {
+      terminal ||= isTerminalResponseEventType(eventType(event));
       this.#addEvent(event, null);
     }
     if (stream.controller.signal?.aborted) {
       throw this._userAbortError();
+    }
+    if (!terminal) {
+      throw new StreamIncompleteError();
     }
     return this.#endRequest();
   }
@@ -694,8 +805,9 @@ export class ResponseStream<ParsedT = null>
   /**
    * Waits for the stream to end and returns its latest accumulated response.
    *
-   * A clean end after at least one response event resolves even when the response is
-   * incomplete. Network errors, cancellation, and streams without a response reject.
+   * A Responses stream resolves only after a terminal lifecycle event. A clean
+   * transport EOF without one is treated as a truncated response and rejects.
+   * Network errors, cancellation, and streams without a response also reject.
    */
   async finalResponse(): Promise<ParsedResponse<ParsedT>> {
     await this.done();
@@ -721,6 +833,69 @@ function outputIdentity(item: Response['output'][number]): string {
     !hasRoutedOutputCallIdentity(item) && hasOwn(item, 'id') ? item.id : null,
     hasOwn(item, 'call_id') && 'call_id' in item ? item.call_id : null,
   ]);
+}
+
+function eventType(event: ResponseStreamEvent): ResponseStreamEvent['type'] {
+  return event.type;
+}
+
+function eventSequenceNumber(event: ResponseStreamEvent): number | undefined {
+  const { sequence_number } = event;
+  return Number.isSafeInteger(sequence_number) ? sequence_number : undefined;
+}
+
+function isTerminalResponseEventType(type: ResponseStreamEvent['type']): boolean {
+  return type === 'response.completed' || type === 'response.failed' || type === 'response.incomplete';
+}
+
+function normalizeStreamRetryCount(value: number | undefined): number {
+  if (value == null || !Number.isFinite(value) || value <= 0) {
+    return 0;
+  }
+  return Math.min(Math.floor(value), Number.MAX_SAFE_INTEGER);
+}
+
+// oxlint-disable-next-line anti-slop/no-unknown-parameters -- Catch values are untyped; this predicate only classifies transport failures.
+function isRetryableResponseStreamError(error: unknown): boolean {
+  if (error instanceof StreamIncompleteError) {
+    return true;
+  }
+  // Protocol validation, provider error events, and user abort/errors are not
+  // transport failures and must not trigger a second billable request.
+  return !(error instanceof OpenAIError);
+}
+
+/**
+ * Reuses caller-provided idempotency settings and supplies one for a new
+ * streaming request so a retry after an interrupted body cannot be billed as a
+ * second generation. Explicit nulls still disable the header.
+ */
+function withStreamIdempotencyKey(
+  client: OpenAI,
+  options: RequestOptions | undefined,
+): RequestOptions | undefined {
+  const headers = buildHeaders([options?.headers]);
+  const defaultHeaders = buildHeaders([client['_options']?.defaultHeaders]);
+  if (
+    headers.nulls.has('idempotency-key') ||
+    defaultHeaders.nulls.has('idempotency-key') ||
+    headers.values.has('idempotency-key') ||
+    defaultHeaders.values.has('idempotency-key')
+  ) {
+    return options;
+  }
+
+  const idempotencyKey = options?.idempotencyKey ?? createStreamIdempotencyKey(client);
+  headers.values.set('idempotency-key', idempotencyKey);
+  return { ...options, headers: headers.values, idempotencyKey };
+}
+
+function createStreamIdempotencyKey(client: OpenAI): string {
+  try {
+    return client['defaultIdempotencyKey']();
+  } catch {
+    return `stainless-node-retry-${uuid4()}`;
+  }
 }
 
 function finalizeResponse<ParsedT>(
